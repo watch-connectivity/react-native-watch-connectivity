@@ -70,15 +70,21 @@ export function _subscribeNativeUserInfoEvent<
   cb: WatchEventCallbacks<UserInfo>['user-info'],
   addListener: AddListenerFn = _addListener
 ) {
-  let initialized = false;
-  const xtra: UserInfo[] = [];
+  let missedIds: Set<string> | null = null;
+  const early: QueuedUserInfo<UserInfo>[] = [];
 
-  _getMissedUserInfo<UserInfo>().then((info) => {
-    const combined = [...xtra, ...info];
-    if (combined.length) {
-      cb(combined);
+  // Native buffers the event for an item it also keeps in its queue, so an item can arrive both ways.
+  _getMissedUserInfo<UserInfo>().then((missed) => {
+    const ids = new Set(missed.map((item) => item.id));
+    for (const item of early) {
+      ids.delete(item.id);
     }
-    initialized = true;
+    const combined = [...early, ...missed.filter((item) => ids.has(item.id))];
+    early.length = 0;
+    missedIds = ids;
+    if (combined.length) {
+      cb(combined.map((item) => item.userInfo));
+    }
   });
 
   return addListener<
@@ -86,10 +92,10 @@ export function _subscribeNativeUserInfoEvent<
     QueuedUserInfo<UserInfo>
   >(WatchEvent.EVENT_WATCH_USER_INFO_RECEIVED, (item) => {
     _dequeueUserInfo(item);
-    if (initialized) {
+    if (!missedIds) {
+      early.push(item);
+    } else if (!missedIds.delete(item.id)) {
       cb([item.userInfo]);
-    } else {
-      xtra.push(item.userInfo);
     }
   });
 }

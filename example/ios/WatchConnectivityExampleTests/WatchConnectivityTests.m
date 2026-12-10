@@ -24,6 +24,7 @@ typedef void (^RejectBlock)(NSString *code, NSString *message, NSError *error);
 - (void)session:(id)session didReceiveMessage:(NSDictionary *)message replyHandler:(void (^)(NSDictionary *))replyHandler;
 - (void)replyToMessageWithId:(NSString *)messageId message:(NSDictionary *)message;
 - (void)session:(id)session didReceiveUserInfo:(NSDictionary *)userInfo;
+- (double)userInfoReceiveTimestamp;
 - (void)session:(id)session didReceiveFile:(id)file;
 - (void)getQueuedUserInfo:(ResolveBlock)resolve reject:(RejectBlock)reject;
 - (void)getQueuedFiles:(ResolveBlock)resolve reject:(RejectBlock)reject;
@@ -53,6 +54,10 @@ static Class RecordingModuleClass(void) {
       }
     });
     class_addMethod(recordingClass, @selector(sendEventWithName:body:), send, "v@:@@");
+    IMP clock = imp_implementationWithBlock(^double(id module) {
+      return 1700000000000.0;
+    });
+    class_addMethod(recordingClass, @selector(userInfoReceiveTimestamp), clock, "d@:");
     objc_registerClassPair(recordingClass);
   });
   return recordingClass;
@@ -354,6 +359,30 @@ static Class RecordingModuleClass(void) {
 
   XCTAssertEqual(queued.count, 1u);
   XCTAssertEqualObjects(queued.allValues.firstObject, (@{@"n": @1}));
+}
+
+- (void)testUserInfoReceivedInTheSameMillisecondIsAllQueued {
+  NSArray<NSDictionary *> *payloads = @[@{@"n": @1}, @{@"n": @2}];
+  [self.module addListener:@"WatchUserInfoReceived"];
+  for (NSDictionary *payload in payloads) {
+    [self.module session:self.fakeSession didReceiveUserInfo:payload];
+  }
+  __block NSDictionary *queued;
+
+  [self.module getQueuedUserInfo:^(id result) { queued = result; } reject:nil];
+
+  NSArray<NSDictionary *> *events = objc_getAssociatedObject(self.module, kSentEventsKey);
+  XCTAssertEqualObjects([self sentEventNames], (@[@"WatchUserInfoReceived", @"WatchUserInfoReceived"]));
+  XCTAssertEqual(queued.count, payloads.count);
+  for (NSUInteger i = 0; i < events.count && i < payloads.count; i++) {
+    NSDictionary *body = events[i][@"body"];
+    NSString *eventId = body[@"id"];
+    XCTAssertNotNil(eventId);
+    XCTAssertEqualObjects(body[@"userInfo"], payloads[i]);
+    if (eventId) {
+      XCTAssertEqualObjects(queued[eventId], payloads[i]);
+    }
+  }
 }
 
 - (void)testQueuedFilesResolveTheItemsBeforeClearingThem {

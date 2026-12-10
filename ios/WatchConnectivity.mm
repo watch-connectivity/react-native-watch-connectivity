@@ -46,6 +46,7 @@ static const NSUInteger MAX_PENDING_EVENTS = 1000;
   NSObject *stateLock;
   NSMutableSet<NSString *> *observedEventNames;
   NSMutableArray<NSDictionary *> *pendingEvents;
+  double lastUserInfoTimestamp;
 }
 
 + (NSString *)moduleName
@@ -588,11 +589,19 @@ didReceiveApplicationContext:(NSDictionary<NSString *, id> *)applicationContext 
   }
 }
 
+- (double)userInfoReceiveTimestamp {
+  return jsTimestamp();
+}
+
 - (void)   session:(WCSession *)session
 didReceiveUserInfo:(NSDictionary<NSString *, id> *)userInfo {
-  double ts = jsTimestamp();
-  NSString *timestamp = [@(ts) stringValue];
+  double ts;
+  NSString *timestamp;
   @synchronized(stateLock) {
+    // The timestamp is the item's id, so one received in the same millisecond as the last takes the next one.
+    ts = MAX([self userInfoReceiveTimestamp], lastUserInfoTimestamp + 1);
+    lastUserInfoTimestamp = ts;
+    timestamp = [@(ts) stringValue];
     self.queuedUserInfo[timestamp] = userInfo;
   }
   [self dispatchEventWithName:EVENT_WATCH_USER_INFO_RECEIVED body:@{@"userInfo": userInfo, @"timestamp": @(ts), @"id": timestamp}];
