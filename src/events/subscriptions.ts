@@ -76,11 +76,15 @@ export function _subscribeNativeUserInfoEvent<
   // Native buffers the event for an item it also keeps in its queue, so an item can arrive both ways.
   _getMissedUserInfo<UserInfo>().then((missed) => {
     const ids = new Set(missed.map((item) => item.id));
-    const combined = [...early.filter((item) => !ids.has(item.id)), ...missed];
+    for (const item of early) {
+      ids.delete(item.id);
+    }
+    const combined = [...early, ...missed.filter((item) => ids.has(item.id))];
+    early.length = 0;
+    missedIds = ids;
     if (combined.length) {
       cb(combined.map((item) => item.userInfo));
     }
-    missedIds = ids;
   });
 
   return addListener<
@@ -90,7 +94,7 @@ export function _subscribeNativeUserInfoEvent<
     _dequeueUserInfo(item);
     if (!missedIds) {
       early.push(item);
-    } else if (!missedIds.has(item.id)) {
+    } else if (!missedIds.delete(item.id)) {
       cb([item.userInfo]);
     }
   });

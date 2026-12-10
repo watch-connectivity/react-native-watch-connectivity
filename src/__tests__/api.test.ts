@@ -236,6 +236,22 @@ describe('user info', () => {
     expect(received).toEqual([{ n: 1 }]);
   });
 
+  it('preserves arrival order when queued user info replays before a fresh event', async () => {
+    const replay = queueUserInfoReceivedBeforeListening();
+    const received: unknown[] = [];
+
+    watchEvents.on('user-info', (infos) => received.push(...infos));
+    emitNativeEvent('WatchUserInfoReceived', replay);
+    emitNativeEvent('WatchUserInfoReceived', {
+      id: '2000',
+      timestamp: 2000,
+      userInfo: { n: 2 },
+    });
+    await flushPromises();
+
+    expect(received).toEqual([{ n: 1 }, { n: 2 }]);
+  });
+
   it('delivers user info received after listening', async () => {
     const received: unknown[] = [];
 

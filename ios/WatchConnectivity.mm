@@ -589,13 +589,17 @@ didReceiveApplicationContext:(NSDictionary<NSString *, id> *)applicationContext 
   }
 }
 
+- (double)userInfoReceiveTimestamp {
+  return jsTimestamp();
+}
+
 - (void)   session:(WCSession *)session
 didReceiveUserInfo:(NSDictionary<NSString *, id> *)userInfo {
   double ts;
   NSString *timestamp;
   @synchronized(stateLock) {
     // The timestamp is the item's id, so one received in the same millisecond as the last takes the next one.
-    ts = MAX(jsTimestamp(), lastUserInfoTimestamp + 1);
+    ts = MAX([self userInfoReceiveTimestamp], lastUserInfoTimestamp + 1);
     lastUserInfoTimestamp = ts;
     timestamp = [@(ts) stringValue];
     self.queuedUserInfo[timestamp] = userInfo;
