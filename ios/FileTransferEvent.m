@@ -5,7 +5,7 @@
 @implementation FileTransferEvent
 
 - (id)nullify:(id)anything {
-  return anything == nil ? [NSNull null] : anything;
+  return nullify(anything);
 }
 
 - (NSDictionary<NSString *, id> *)serialize {

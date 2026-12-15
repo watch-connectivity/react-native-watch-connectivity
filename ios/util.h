@@ -6,6 +6,7 @@ extern "C" {
 
 double jsTimestamp(void);
 NSString *uuid(void);
+id nullify(id value);
 NSDictionary *dictionaryFromError(NSError *error);
 NSError *sessionNotSupportedError(void);
 

@@ -2,7 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
-## [3.0.1] - 2026-11-21
+## Unreleased
+
+### Fixed
+
+- A failed `transferUserInfo` no longer crashes the app when iOS reports the transfer with no `userInfo`. The native module threw `attempt to insert nil object` while building the `user-info-error` event, even when nothing listened to it. Every native event body now turns missing values into `null`, and a body is built only once its event has a listener. `user-info-error`'s `userInfo` is `null` in that case.
+
+ - 2026-11-21
 
 [Compare with 3.0.0](https://github.com/mtford90/react-native-watch-connectivity/compare/3.0.0...3.0.1)
 
