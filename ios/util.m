@@ -13,12 +13,17 @@ NSString *uuid(void) {
   return uuidString;
 }
 
+// Dictionary literals throw on nil, so every value taken from a system object goes through here.
+id nullify(id value) {
+  return value == nil ? [NSNull null] : value;
+}
+
 // The full userInfo can hold values the bridge cannot serialise (URLs, nested
 // errors), so events carry only what JS needs to build a WatchError.
 NSDictionary *dictionaryFromError(NSError *error) {
   return @{
     @"code": @(error.code),
-    @"domain": error.domain,
+    @"domain": nullify(error.domain),
     @"message": error.localizedDescription ?: @""
   };
 }

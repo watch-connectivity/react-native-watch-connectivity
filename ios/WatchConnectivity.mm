@@ -40,6 +40,17 @@ static void rejectWithError(RCTPromiseRejectBlock reject, NSError *error) {
 // (file progress, for example) from growing without limit.
 static const NSUInteger MAX_PENDING_EVENTS = 1000;
 
+// Event bodies are built from Apple's objects, which can be nil where the headers promise otherwise (WCSession
+// hands a failed transfer's userInfo back as nil, for example). A nil in a dictionary literal throws, and nothing in
+// the app can catch that on the session queue. A body is therefore built only once an event has a listener, and
+// always through eventBody, which turns whatever is missing into null.
+typedef NSDictionary<NSString *, id> *(^EventBodyBuilder)(void);
+
+static NSDictionary<NSString *, id> *eventBody(EventBodyBuilder build) {
+  NSDictionary<NSString *, id> *body = build();
+  return body ?: @{};
+}
+
 @implementation WatchConnectivity {
   // WCSession calls its delegate on a background queue while JS calls the module on its method queue, so the event
   // buffer, the received queues and the reply handlers are only touched while holding this lock.
@@ -121,7 +132,8 @@ static const NSUInteger MAX_PENDING_EVENTS = 1000;
   }
 
   for (NSDictionary *event in ready) {
-    [self sendEventWithName:event[@"name"] body:event[@"body"]];
+    EventBodyBuilder build = event[@"build"];
+    [self sendEventWithName:event[@"name"] body:eventBody(build)];
   }
 }
 
@@ -153,25 +165,25 @@ static const NSUInteger MAX_PENDING_EVENTS = 1000;
 activationDidCompleteWithState:(WCSessionActivationState)activationState
                          error:(NSError *)error {
   if (error) {
-    [self dispatchEventWithName:EVENT_ACTIVATION_ERROR body:@{@"error": dictionaryFromError(error)}];
+    [self dispatchEventWithName:EVENT_ACTIVATION_ERROR body:^{ return @{@"error": dictionaryFromError(error)}; }];
     return;
   }
 
   // After a watch switch the session describes a different watch, so report its state afresh.
-  [self dispatchEventWithName:EVENT_PAIR_STATUS_CHANGED body:@{@"paired": @(session.isPaired)}];
-  [self dispatchEventWithName:EVENT_INSTALL_STATUS_CHANGED body:@{@"installed": @(session.isWatchAppInstalled)}];
-  [self dispatchEventWithName:EVENT_WATCH_REACHABILITY_CHANGED body:@{@"reachability": @(session.reachable)}];
+  [self dispatchEventWithName:EVENT_PAIR_STATUS_CHANGED body:^{ return @{@"paired": @(session.isPaired)}; }];
+  [self dispatchEventWithName:EVENT_INSTALL_STATUS_CHANGED body:^{ return @{@"installed": @(session.isWatchAppInstalled)}; }];
+  [self dispatchEventWithName:EVENT_WATCH_REACHABILITY_CHANGED body:^{ return @{@"reachability": @(session.reachable)}; }];
 }
 
 // Apple requires the iOS app to reactivate the session once the previous watch's callbacks have finished, so that
 // the session serves the newly selected watch.
 - (void)sessionDidDeactivate:(WCSession *)session {
-  [self dispatchEventWithName:EVENT_SESSION_DID_DEACTIVATE body:@{}];
+  [self dispatchEventWithName:EVENT_SESSION_DID_DEACTIVATE body:^{ return @{}; }];
   [session activateSession];
 }
 
 - (void)sessionDidBecomeInactive:(WCSession *)session {
-  [self dispatchEventWithName:EVENT_SESSION_BECAME_INACTIVE body:@{}];
+  [self dispatchEventWithName:EVENT_SESSION_BECAME_INACTIVE body:^{ return @{}; }];
 }
 
 #pragma mark - Support
@@ -215,7 +227,7 @@ activationDidCompleteWithState:(WCSessionActivationState)activationState
 
 - (void)sessionReachabilityDidChange:(WCSession *)session {
   BOOL reachable = session.reachable;
-  [self dispatchEventWithName:EVENT_WATCH_REACHABILITY_CHANGED body:@{@"reachability": @(reachable)}];
+  [self dispatchEventWithName:EVENT_WATCH_REACHABILITY_CHANGED body:^{ return @{@"reachability": @(reachable)}; }];
 }
 
 #pragma mark - isPaired
@@ -265,7 +277,7 @@ activationDidCompleteWithState:(WCSessionActivationState)activationState
 
 - (void)  session:(WCSession *)session
 didReceiveMessage:(NSDictionary<NSString *, id> *)message {
-  [self dispatchEventWithName:EVENT_RECEIVE_MESSAGE body:message];
+  [self dispatchEventWithName:EVENT_RECEIVE_MESSAGE body:^{ return message; }];
 }
 
 - (void)  session:(WCSession *)session
@@ -278,7 +290,7 @@ didReceiveMessage:(NSDictionary<NSString *, id> *)message
     self.replyHandlers[messageId] = replyHandler;
   }
 
-  [self dispatchEventWithName:EVENT_RECEIVE_MESSAGE body:mutableMessage];
+  [self dispatchEventWithName:EVENT_RECEIVE_MESSAGE body:^{ return mutableMessage; }];
 }
 
 #pragma mark - Message Data
@@ -304,7 +316,7 @@ didReceiveMessage:(NSDictionary<NSString *, id> *)message
 - (void)      session:(WCSession *)session
 didReceiveMessageData:(NSData *)messageData
          replyHandler:(void (^)(NSData *_Nonnull))replyHandler {
-  [self dispatchEventWithName:EVENT_RECEIVE_MESSAGE_DATA body:@{@"data": messageData}];
+  [self dispatchEventWithName:EVENT_RECEIVE_MESSAGE_DATA body:^{ return @{@"data": nullify(messageData)}; }];
 }
 
 #pragma mark - Files
@@ -332,7 +344,7 @@ didReceiveMessageData:(NSData *)messageData
 
   FileTransferEvent *event = [self getFileTransferEvent:transfer];
 
-  [self dispatchEventWithName:EVENT_FILE_TRANSFER body:[event serializeWithEventType:FILE_EVENT_STARTED]];
+  [self dispatchEventWithName:EVENT_FILE_TRANSFER body:^{ return [event serializeWithEventType:FILE_EVENT_STARTED]; }];
 
   resolve(transferId);
 }
@@ -399,7 +411,7 @@ didReceiveMessageData:(NSData *)messageData
   }
 
   if (!ids || !ids.count) {
-    [self dispatchEventWithName:EVENT_WATCH_FILE_RECEIVED body:remaining];
+    [self dispatchEventWithName:EVENT_WATCH_FILE_RECEIVED body:^{ return remaining; }];
   }
 }
 
@@ -429,12 +441,13 @@ didReceiveMessageData:(NSData *)messageData
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context {
   if ([keyPath hasPrefix:@"progress"]) {
     WCSessionFileTransfer *transfer = object;
-    FileTransferEvent *event = [self getFileTransferEvent:transfer];
-    [self dispatchEventWithName:EVENT_FILE_TRANSFER body:[event serializeWithEventType:FILE_EVENT_PROGRESS]];
+    [self dispatchEventWithName:EVENT_FILE_TRANSFER body:^{
+      return [[self getFileTransferEvent:transfer] serializeWithEventType:FILE_EVENT_PROGRESS];
+    }];
   } else if ([keyPath isEqualToString:@"paired"]) {
-    [self dispatchEventWithName:EVENT_PAIR_STATUS_CHANGED body:@{@"paired": change[NSKeyValueChangeNewKey]}];
+    [self dispatchEventWithName:EVENT_PAIR_STATUS_CHANGED body:^{ return @{@"paired": nullify(change[NSKeyValueChangeNewKey])}; }];
   } else if ([keyPath isEqualToString:@"watchAppInstalled"]) {
-    [self dispatchEventWithName:EVENT_INSTALL_STATUS_CHANGED body:@{@"installed": change[NSKeyValueChangeNewKey]}];
+    [self dispatchEventWithName:EVENT_INSTALL_STATUS_CHANGED body:^{ return @{@"installed": nullify(change[NSKeyValueChangeNewKey])}; }];
   }
 }
 
@@ -459,19 +472,19 @@ didReceiveMessageData:(NSData *)messageData
     @"id": fileId,
     @"timestamp": timestamp,
     @"url": destinationURL.absoluteString,
-    @"metadata": file.metadata != nil ? file.metadata : [NSNull null]
+    @"metadata": nullify(file.metadata)
   };
 
   if (error) {
     NSLog(@"Copying received file error: %@ %@", error, error.userInfo);
-    [self dispatchEventWithName:EVENT_WATCH_FILE_ERROR body:@{@"fileInfo": fileInfo, @"error": dictionaryFromError(error)}];
+    [self dispatchEventWithName:EVENT_WATCH_FILE_ERROR body:^{ return @{@"fileInfo": fileInfo, @"error": dictionaryFromError(error)}; }];
     return;
   }
 
   @synchronized(stateLock) {
     self.queuedFiles[fileId] = fileInfo;
   }
-  [self dispatchEventWithName:EVENT_WATCH_FILE_RECEIVED body:fileInfo];
+  [self dispatchEventWithName:EVENT_WATCH_FILE_RECEIVED body:^{ return fileInfo; }];
 }
 
 - (void)      session:(WCSession *)session
@@ -492,10 +505,10 @@ didFinishFileTransfer:(WCSessionFileTransfer *)fileTransfer
         transferInfo.error = error;
         FileTransferEvent *event = [self getFileTransferEvent:fileTransfer];
         [self dispatchEventWithName:EVENT_FILE_TRANSFER
-                               body:[event serializeWithEventType:FILE_EVENT_ERROR]];
+                               body:^{ return [event serializeWithEventType:FILE_EVENT_ERROR]; }];
       } else {
         FileTransferEvent *event = [self getFileTransferEvent:fileTransfer];
-        [self dispatchEventWithName:EVENT_FILE_TRANSFER body:[event serializeWithEventType:FILE_EVENT_FINISHED]];
+        [self dispatchEventWithName:EVENT_FILE_TRANSFER body:^{ return [event serializeWithEventType:FILE_EVENT_FINISHED]; }];
       }
 
       WCSessionFileTransfer *transfer = transferInfo.transfer;
@@ -520,7 +533,7 @@ didFinishFileTransfer:(WCSessionFileTransfer *)fileTransfer
   if (!isUpdated || error) {
     NSError *failure = error ?: [NSError errorWithDomain:WCErrorDomain code:WCErrorCodeGenericError userInfo:nil];
     NSLog(@"Application context update error: %@ %@", failure, [failure userInfo]);
-    [self dispatchEventWithName:EVENT_WATCH_APPLICATION_CONTEXT_ERROR body:@{@"context": context, @"error": dictionaryFromError(failure)}];
+    [self dispatchEventWithName:EVENT_WATCH_APPLICATION_CONTEXT_ERROR body:^{ return @{@"context": nullify(context), @"error": dictionaryFromError(failure)}; }];
     rejectWithError(reject, failure);
     return;
   }
@@ -543,7 +556,7 @@ didFinishFileTransfer:(WCSessionFileTransfer *)fileTransfer
 // to it and overwrite the context this phone sends.
 - (void)             session:(WCSession *)session
 didReceiveApplicationContext:(NSDictionary<NSString *, id> *)applicationContext {
-  [self dispatchEventWithName:EVENT_APPLICATION_CONTEXT_RECEIVED body:applicationContext];
+  [self dispatchEventWithName:EVENT_APPLICATION_CONTEXT_RECEIVED body:^{ return applicationContext; }];
 }
 
 #pragma mark - User Info
@@ -578,14 +591,14 @@ didReceiveApplicationContext:(NSDictionary<NSString *, id> *)applicationContext 
   }
 
   if (!ids || !ids.count) {
-    [self dispatchEventWithName:EVENT_WATCH_USER_INFO_RECEIVED body:remaining];
+    [self dispatchEventWithName:EVENT_WATCH_USER_INFO_RECEIVED body:^{ return remaining; }];
   }
 }
 
 - (void)session:(WCSession *)session didFinishUserInfoTransfer:(WCSessionUserInfoTransfer *)userInfoTransfer error:(NSError *)error {
   if (error) {
     NSLog(@"User info transfer error: %@ %@", error, [error userInfo]);
-    [self dispatchEventWithName:EVENT_WATCH_USER_INFO_ERROR body:@{@"userInfo": [userInfoTransfer userInfo], @"error": dictionaryFromError(error)}];
+    [self dispatchEventWithName:EVENT_WATCH_USER_INFO_ERROR body:^{ return @{@"userInfo": nullify(userInfoTransfer.userInfo), @"error": dictionaryFromError(error)}; }];
   }
 }
 
@@ -604,23 +617,23 @@ didReceiveUserInfo:(NSDictionary<NSString *, id> *)userInfo {
     timestamp = [@(ts) stringValue];
     self.queuedUserInfo[timestamp] = userInfo;
   }
-  [self dispatchEventWithName:EVENT_WATCH_USER_INFO_RECEIVED body:@{@"userInfo": userInfo, @"timestamp": @(ts), @"id": timestamp}];
+  [self dispatchEventWithName:EVENT_WATCH_USER_INFO_RECEIVED body:^{ return @{@"userInfo": nullify(userInfo), @"timestamp": @(ts), @"id": timestamp}; }];
 }
 
 #pragma mark - Events
 
 - (void)dispatchEventWithName:(NSString *)name
-                         body:(NSDictionary<NSString *, id> *)body {
+                         body:(EventBodyBuilder)build {
   @synchronized(stateLock) {
     if (![observedEventNames containsObject:name]) {
-      [pendingEvents addObject:@{@"name": name, @"body": body}];
+      [pendingEvents addObject:@{@"name": name, @"build": [build copy]}];
       if (pendingEvents.count > MAX_PENDING_EVENTS) {
         [pendingEvents removeObjectAtIndex:0];
       }
       return;
     }
   }
-  [self sendEventWithName:name body:body];
+  [self sendEventWithName:name body:eventBody(build)];
 }
 
 @end

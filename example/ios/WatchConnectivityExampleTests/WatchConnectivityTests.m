@@ -24,10 +24,28 @@ typedef void (^RejectBlock)(NSString *code, NSString *message, NSError *error);
 - (void)session:(id)session didReceiveMessage:(NSDictionary *)message replyHandler:(void (^)(NSDictionary *))replyHandler;
 - (void)replyToMessageWithId:(NSString *)messageId message:(NSDictionary *)message;
 - (void)session:(id)session didReceiveUserInfo:(NSDictionary *)userInfo;
+- (void)session:(id)session didFinishUserInfoTransfer:(id)transfer error:(NSError *)error;
+- (void)session:(id)session didFinishFileTransfer:(id)transfer error:(NSError *)error;
+- (void)session:(id)session didReceiveMessageData:(NSData *)data replyHandler:(void (^)(NSData *))replyHandler;
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context;
 - (double)userInfoReceiveTimestamp;
 - (void)session:(id)session didReceiveFile:(id)file;
 - (void)getQueuedUserInfo:(ResolveBlock)resolve reject:(RejectBlock)reject;
 - (void)getQueuedFiles:(ResolveBlock)resolve reject:(RejectBlock)reject;
+@end
+
+// Stands in for a WCSessionUserInfoTransfer that iOS reports as failed: its userInfo is nil. It counts reads so a
+// test can tell whether the module touched it.
+@interface FakeUserInfoTransfer : NSObject
+@property (nonatomic, copy) NSDictionary *userInfo;
+@property (nonatomic) NSInteger userInfoReadCount;
+@end
+
+@implementation FakeUserInfoTransfer
+- (NSDictionary *)userInfo {
+  self.userInfoReadCount += 1;
+  return _userInfo;
+}
 @end
 
 // Stands in for WCSessionFile.
@@ -127,8 +145,18 @@ static Class RecordingModuleClass(void) {
   self.module = nil;
 }
 
+// Buffered events hold the block that builds their body, so the body is built here, as it is on delivery.
 - (NSArray<NSDictionary *> *)pendingEvents {
-  return [[self.module valueForKey:@"pendingEvents"] copy];
+  NSMutableArray *events = [NSMutableArray array];
+  for (NSDictionary *event in [[self.module valueForKey:@"pendingEvents"] copy]) {
+    NSDictionary *(^build)(void) = event[@"build"];
+    [events addObject:@{@"name": event[@"name"], @"body": build()}];
+  }
+  return events;
+}
+
+- (NSArray<NSString *> *)pendingEventNames {
+  return [[[self.module valueForKey:@"pendingEvents"] copy] valueForKey:@"name"];
 }
 
 - (NSArray<NSString *> *)sentEventNames {
@@ -138,9 +166,6 @@ static Class RecordingModuleClass(void) {
   }
 }
 
-- (NSArray<NSString *> *)pendingEventNames {
-  return [[self pendingEvents] valueForKey:@"name"];
-}
 
 - (NSError *)watchError:(WCErrorCode)code {
   return [NSError errorWithDomain:WCErrorDomain code:code userInfo:nil];
@@ -267,6 +292,82 @@ static Class RecordingModuleClass(void) {
   XCTAssertEqualObjects(event[@"body"][@"error"][@"code"], @(WCErrorCodeDeviceNotPaired));
   XCTAssertEqualObjects(event[@"body"][@"error"][@"domain"], WCErrorDomain);
   XCTAssertTrue([event[@"body"][@"error"][@"message"] isKindOfClass:[NSString class]]);
+}
+
+#pragma mark - Nil from the system
+
+// iOS reported a phone-to-watch transfer as failed with a nil userInfo, and the module threw
+// "attempt to insert nil object" on the session queue, crashing the app.
+- (void)testAFailedUserInfoTransferWithNoUserInfoIsReportedWithNull {
+  FakeUserInfoTransfer *transfer = [FakeUserInfoTransfer new];
+  [self.module addListener:@"WatchUserInfoError"];
+
+  [self.module session:self.fakeSession didFinishUserInfoTransfer:transfer error:[self watchError:WCErrorCodeGenericError]];
+
+  NSArray<NSDictionary *> *events = objc_getAssociatedObject(self.module, kSentEventsKey);
+  XCTAssertEqual(events.count, 1u);
+  XCTAssertEqualObjects(events[0][@"name"], @"WatchUserInfoError");
+  XCTAssertEqualObjects(events[0][@"body"][@"userInfo"], [NSNull null]);
+  XCTAssertEqualObjects(events[0][@"body"][@"error"][@"code"], @(WCErrorCodeGenericError));
+}
+
+- (void)testAFailedUserInfoTransferNobodyListensToIsNeverReadUntilAListenerArrives {
+  FakeUserInfoTransfer *transfer = [FakeUserInfoTransfer new];
+
+  [self.module session:self.fakeSession didFinishUserInfoTransfer:transfer error:[self watchError:WCErrorCodeGenericError]];
+  XCTAssertEqual(transfer.userInfoReadCount, 0);
+
+  [self.module addListener:@"WatchUserInfoError"];
+  XCTAssertEqual(transfer.userInfoReadCount, 1);
+}
+
+- (void)testAFailedUserInfoTransferKeepsItsUserInfo {
+  FakeUserInfoTransfer *transfer = [FakeUserInfoTransfer new];
+  transfer.userInfo = @{@"token": @"abc"};
+  [self.module addListener:@"WatchUserInfoError"];
+
+  [self.module session:self.fakeSession didFinishUserInfoTransfer:transfer error:[self watchError:WCErrorCodeGenericError]];
+
+  NSArray<NSDictionary *> *events = objc_getAssociatedObject(self.module, kSentEventsKey);
+  XCTAssertEqualObjects(events[0][@"body"][@"userInfo"], (@{@"token": @"abc"}));
+}
+
+- (void)testEveryDelegateCallbackSurvivesNilValuesWithAListener {
+  NSArray<NSString *> *names = @[
+    @"WatchUserInfoError", @"WatchFileTransfer", @"WatchActivationError", @"WatchReceiveMessage",
+    @"WatchReceiveMessageData", @"WatchUserInfoReceived", @"WatchApplicationContextReceived",
+    @"WatchFileReceived", @"WatchFileError", @"WatchPairStatusChanged", @"WatchInstallStatusChanged",
+  ];
+  for (NSString *name in names) {
+    [self.module addListener:name];
+  }
+  NSError *error = [self watchError:WCErrorCodeGenericError];
+
+  XCTAssertNoThrow([self.module session:self.fakeSession didFinishUserInfoTransfer:nil error:error]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didFinishUserInfoTransfer:[FakeUserInfoTransfer new] error:error]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didFinishFileTransfer:nil error:error]);
+  XCTAssertNoThrow([self.module session:self.fakeSession activationDidCompleteWithState:WCSessionActivationStateNotActivated error:error]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didReceiveMessage:nil]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didReceiveMessage:nil replyHandler:^(NSDictionary *reply) {}]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didReceiveMessageData:nil replyHandler:^(NSData *reply) {}]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didReceiveUserInfo:nil]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didReceiveApplicationContext:nil]);
+  XCTAssertNoThrow([self.module observeValueForKeyPath:@"paired" ofObject:self.fakeSession change:@{} context:nil]);
+  XCTAssertNoThrow([self.module observeValueForKeyPath:@"watchAppInstalled" ofObject:self.fakeSession change:@{} context:nil]);
+  XCTAssertNoThrow([self.module updateApplicationContext:nil
+                                                 resolve:^(id result) {}
+                                                  reject:^(NSString *code, NSString *message, NSError *e) {}]);
+}
+
+- (void)testEveryDelegateCallbackSurvivesNilValuesWithoutAListener {
+  NSError *error = [self watchError:WCErrorCodeGenericError];
+
+  XCTAssertNoThrow([self.module session:self.fakeSession didFinishUserInfoTransfer:nil error:error]);
+  XCTAssertNoThrow([self.module session:self.fakeSession activationDidCompleteWithState:WCSessionActivationStateNotActivated error:error]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didReceiveMessageData:nil replyHandler:^(NSData *reply) {}]);
+  XCTAssertNoThrow([self.module session:self.fakeSession didReceiveUserInfo:nil]);
+  XCTAssertNoThrow([self.module observeValueForKeyPath:@"paired" ofObject:self.fakeSession change:@{} context:nil]);
+  XCTAssertNotEqual([self pendingEventNames].count, 0u);
 }
 
 #pragma mark - Watch switching
